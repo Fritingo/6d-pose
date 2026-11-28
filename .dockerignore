@@ -1,0 +1,18 @@
+# Exclude model weights, TensorRT engines, git history, and docs from Docker build context
+cache/
+.git/
+.github/
+docs/
+.env
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+*.engine
+*.plan
+*.pth
+*.pt
+*.onnx

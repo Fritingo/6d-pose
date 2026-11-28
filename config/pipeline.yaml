@@ -1,0 +1,78 @@
+# ==============================================================================
+# ROS 2 Jazzy Node Parameters for `sam3_wapr_pose_node`
+# ==============================================================================
+sam3_wapr_pose_node:
+  ros__parameters:
+    # --- Configuration Files ---
+    objects_config_path: "/workspace/config/objects.yaml"
+
+    # --- Input ROS 2 Topics (Defaults match Intel RealSense / aligned RGB-D convention) ---
+    rgb_topic: "/camera/color/image_raw"
+    depth_topic: "/camera/aligned_depth_to_color/image_raw"
+    camera_info_topic: "/camera/color/camera_info"
+    # Optional external 2D detections topic (e.g., RT-DETR) for hybrid/fallback mode
+    external_det2d_topic: "/detections_2d"
+    use_external_det2d: false
+
+    # --- Output ROS 2 Topics & TF2 ---
+    detections_3d_topic: "/pose_estimation/detections_3d"
+    poses_topic: "/pose_estimation/poses"
+    markers_topic: "/pose_estimation/markers"
+    debug_image_topic: "/pose_estimation/debug_image"
+    publish_tf: true
+    publish_debug_image: true
+    publish_markers: true
+    tf_prefix: "object_"
+    camera_frame_override: "" # Leave empty to use RGB header.frame_id
+
+    # --- Depth Decoding ---
+    # 0.001 converts 16UC1 millimeter depth (RealSense/Orbbec) to meters.
+    # 32FC1 images are treated as already in meters.
+    depth_scale: 0.001
+    min_depth_m: 0.05
+    max_depth_m: 4.0
+
+    # --- Synchronizer & QoS ---
+    sync_queue_size: 10
+    sync_slop_sec: 0.08
+    # "reliable" recommended for large uncompressed RGB-D frames (>500KB); use "best_effort" for SensorDataQoS-only cameras
+    image_qos_reliability: "reliable"
+
+    # --- Backends ---
+    # sam3_backend: "sam3" | "external_only" | "mock"
+    sam3_backend: "sam3"
+    # wapr_backend: "trt" | "torch" | "mock"
+    wapr_backend: "trt"
+    device: "cuda:0"
+
+    # --- Stage 0: SAM 3 Open-Vocabulary Segmentation ---
+    sam3_confidence_threshold: 0.45
+    max_instances_per_object: 1
+
+    # --- Stage 1-3: FRTPose-WAPR.v2 Refinement & Scoring Recipe ---
+    # Localization mode: 12 SO(3) hypotheses -> 3x WAPR -> 2x SAPR -> WBPS scoring
+    num_hypotheses: 12
+    wapr_steps: 3
+    sapr_steps: 2
+    # High-FPS tracking mode: single warm-start hypothesis -> 2x SAPR (>30 FPS on RTX 5070 Ti)
+    tracking_sapr_steps: 2
+
+    # --- Unmasked WAPR Automatic Fallback (for reflective/occluded fragmented masks) ---
+    enable_unmasked_fallback: true
+    min_mask_area_px: 200
+    min_mask_fill_ratio: 0.18
+    min_valid_depth_ratio: 0.25
+    max_mask_components: 6
+
+    # --- Cross-Frame Tracking State Machine ---
+    tracking_enabled: true
+    min_tracking_score: 0.45
+    max_translation_jump_m: 0.35
+    # Set > 0 (e.g. 60) to periodically re-verify via full localization; 0 = only on failure/reset
+    reinit_interval_frames: 0
+    lost_frames_before_reinit: 3
+
+    # --- CAD Metric Unit Guard ---
+    # Logs strong warning if mesh dimension exceeds `max_expected_extent_m` (likely mm instead of m)
+    max_expected_extent_m: 2.0
+    auto_scale_mm_to_m: false

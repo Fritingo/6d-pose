@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# ROS 2 build artifacts
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+
+# Model caches & TensorRT engines (host mounted)
+cache/
+!cache/.gitkeep
+
+# User CAD meshes (keep README and generated demo mesh ignored)
+assets/meshes/*.ply
+assets/meshes/*.obj
+assets/meshes/*.stl
+assets/meshes/*.glb
+assets/meshes/*.png
+assets/meshes/*.jpg
+!assets/meshes/README.md
+
+# Secrets / local overrides
+.env
+*.engine
+*.plan
+*.pth
+*.pt
+*.onnx

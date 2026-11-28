@@ -1,0 +1,28 @@
+# ==============================================================================
+# Target Object Catalog for SAM 3 + FRTPose-WAPR.v2
+# ==============================================================================
+# IMPORTANT (Metric Unit Check):
+#   WAPR strictly requires CAD meshes in METERS (m).
+#   - If your CAD file (.ply / .obj / .stl) is exported in millimeters (mm),
+#     set `scale: 0.001` below!
+#   - The mesh manager will emit a WARNING if any loaded mesh exceeds 2.0 m.
+# ==============================================================================
+
+objects:
+  - name: "demo_box"
+    class_id: "1"
+    # Open-vocabulary concept prompt passed to Meta SAM 3
+    text_prompt: "blue box"
+    # Path inside container (mounted from ./assets/meshes)
+    mesh_path: "/workspace/assets/meshes/demo_box.ply"
+    # 1.0 if mesh is already in meters; 0.001 if mesh is in millimeters (mm -> m)
+    scale: 1.0
+    enabled: true
+
+  # Example industrial workpiece (uncomment and place your CAD file under ./assets/meshes/)
+  # - name: "metal_bracket"
+  #   class_id: "2"
+  #   text_prompt: "metallic L-shaped bracket"
+  #   mesh_path: "/workspace/assets/meshes/metal_bracket.ply"
+  #   scale: 0.001   # CAD exported from SolidWorks in mm -> convert to meters
+  #   enabled: true
