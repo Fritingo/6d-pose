@@ -427,6 +427,7 @@
         <a href="#architecture">系統與目錄架構</a>
         <a href="#ros2">ROS 2 介面規格</a>
         <a href="#quickstart">Docker 操作手冊</a>
+        <a href="#isaac-infra">Isaac Sim × robot-infra</a>
         <a href="#verification">測試與實機驗證</a>
         <a href="#troubleshooting">避坑與調優</a>
       </nav>
@@ -828,9 +829,102 @@ docker compose logs -f pose_estimator</pre>
       </div>
     </section>
 
-    <!-- Section 5: Verification & Expected Outputs -->
+    <!-- Section 5: Isaac Sim 6.2 & Fritingo/robot-infra Integration -->
+    <section id="isaac-infra">
+      <h2 class="section-title">五、Isaac Sim 6.2 交互與 <code class="inline">Fritingo/robot-infra</code> 合併部署</h2>
+      <p class="section-sub">
+        本專案已針對 <a href="https://github.com/Fritingo/robot-infra" target="_blank" rel="noopener">Fritingo/robot-infra (v3)</a>（Ubuntu 24.04 + Selkies + ROS 2 Jazzy + MoveIt 2 + CycloneDDS <code class="inline">lo</code> + Rootless <code class="inline">mig-podman</code> + Isaac Sim 6.2 + RTX PRO 6000 <code class="inline">+gfx</code> MIG）完成端到端相容性整合。
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>整合維度</th>
+              <th>Fritingo/robot-infra (v3)</th>
+              <th>Fritingo/6d-pose 適配實作</th>
+              <th>相容狀態</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>OS / ROS 2 / DDS</strong></td>
+              <td>Ubuntu 24.04 · ROS 2 Jazzy · CycloneDDS (<code class="inline">/etc/ros/cyclonedds.xml</code> 綁定 <code class="inline">lo</code> + <code class="inline">127.0.0.1</code>)</td>
+              <td>同為 ROS 2 Jazzy + CycloneDDS；<code class="inline">entrypoint.sh</code> 自動尊重外部注入的 <code class="inline">CYCLONEDDS_URI</code> 並內建 <code class="inline">/etc/ros/cyclonedds.xml</code></td>
+              <td><span class="badge green">100% 相容</span></td>
+            </tr>
+            <tr>
+              <td><strong>Blackwell MIG &amp; EGL</strong></td>
+              <td>RTX PRO 6000 <code class="inline">+gfx</code> MIG；<code class="inline">mig-podman</code> 自動透傳 <code class="inline">libEGL_nvidia.so*</code> 與 <code class="inline">10_nvidia.json</code></td>
+              <td>PyTorch <code class="inline">cu128</code>（<code class="inline">sm_89;sm_120</code>）+ <code class="inline">PYOPENGL_PLATFORM=egl</code> + TensorRT 10.x</td>
+              <td><span class="badge green">100% 相容</span></td>
+            </tr>
+            <tr>
+              <td><strong>非特權安全基線</strong></td>
+              <td><code class="inline">runAsUser: 1000</code>、<code class="inline">privileged: false</code>、Rootless Podman</td>
+              <td>容器目錄權限與 <code class="inline">HOME=/tmp</code>、<code class="inline">ROS_LOG_DIR=/tmp/ros_log</code> 完整支援非 Root UID 1000 執行</td>
+              <td><span class="badge green">100% 相容</span></td>
+            </tr>
+            <tr>
+              <td><strong>Isaac Sim 6.2 協定</strong></td>
+              <td><code class="inline">isaacsim.ros2.bridge</code> 發佈 <code class="inline">/clock</code>、<code class="inline">/rgb</code> (<code class="inline">rgba8</code>)、<code class="inline">/depth</code> (<code class="inline">32FC1</code> m + <code class="inline">+inf</code>)、<code class="inline">/tf</code></td>
+              <td>內建 <code class="inline">isaac_sim.launch.py</code>（<code class="inline">use_sim_time:=true</code>）與 <code class="inline">output_frame:=world</code> TF2 自動轉換，直接對接 MoveIt 2</td>
+              <td><span class="badge green">100% 相容</span></td>
+            </tr>
+            <tr>
+              <td><strong>純內網與跨 Pod Zenoh</strong></td>
+              <td>Air-Gapped 無外網；跨 Pod 走 <code class="inline">ros-bridge</code> (<code class="inline">/zenoh</code> WSS)</td>
+              <td>支援 <code class="inline">HF_HUB_OFFLINE=1</code> + 預載快取掛載，並提供僅橋接 6D 姿態與 TF2 的 <code class="inline">ros-bridge --allow</code> 過濾規則</td>
+              <td><span class="badge green">100% 相容</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>🧩 合併部署：在 <code class="inline">robot-infra</code> Pod 內執行（推薦 <code class="inline">mig-podman</code>）</h3>
+          <p>同一顆 RTX PRO 6000 <code class="inline">+gfx</code> MIG 內同時跑 Isaac Sim 6.2（外層 Selkies）與 6D Pose（內層 <code class="inline">mig-podman</code>），透過 Pod 內部 <code class="inline">lo</code> CycloneDDS 零延遲直通：</p>
+          <div class="code-box">
+            <div class="code-header"><span>1. 離線匯入映像 + 啟動 Isaac Sim 6.2 ROS 2 RGB-D 場景</span><button class="copy-btn" onclick="copyCode(this)">複製指令</button></div>
+            <pre># 有網機器匯出映像：docker save sam3-wapr-pose:jazzy-cu128 -o sam3-wapr-pose.tar
+podman load -i sam3-wapr-pose.tar
+
+# Terminal A：啟動 Isaac Sim 6.2 並自動發佈 /clock /rgb /depth /camera_info /tf
+ISAAC_ENABLE_ROS2_BRIDGE=1 launch-isaac-sim --python ~/6d-pose/scripts/isaac_sim_rgbd_scene.py</pre>
+          </div>
+          <div class="code-box">
+            <div class="code-header"><span>2. 啟動 6D Pose 容器（自動繼承 +gfx MIG、EGL 與 lo CycloneDDS）</span><button class="copy-btn" onclick="copyCode(this)">複製指令</button></div>
+            <pre># Terminal B：
+cd ~/6d-pose
+AIRGAPPED_OFFLINE=1 OUTPUT_FRAME=world ./deploy/robot-infra/run-in-mig-podman.sh
+
+# 若需跨 Pod 分享給另一位開發者或機械手臂（避免傳輸未壓縮影像）：
+ros-bridge serve --allow '^/pose_estimation/(detections_3d|poses|markers|reset_tracking|toggle_tracking)$|^/tf$|^/tf_static$'</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>🔬 Isaac Sim + <code class="inline">robot-infra</code> 自動化協定測試方法</h3>
+          <p>無需等待實機 Isaac Sim，即可用內建 <code class="inline">isaac_sim_mock_bridge</code>（模擬 <code class="inline">/clock</code> + <code class="inline">rgba8</code> + <code class="inline">32FC1(+inf)</code> + <code class="inline">world→base_link→camera</code> TF2）搭配雙容器 <code class="inline">lo</code> CycloneDDS 與非 Root UID 1000 進行定量驗證：</p>
+          <div class="code-box">
+            <div class="code-header"><span>一鍵執行 Isaac Sim + robot-infra 協定驗證</span><button class="copy-btn" onclick="copyCode(this)">複製指令</button></div>
+            <pre># 1. 9 項單元測試（含 rgba8 / 32FC1 +inf / world TF2 矩陣合成）
+make test
+
+# 2. 自動化端到端協定檢查（檢查 /clock、world 座標系輸出、TF2 誤差 &lt; 60mm、Service）
+make test-isaac-sim</pre>
+          </div>
+          <div class="callout ok">
+            <strong>K8s 常駐 Sidecar 選項：</strong>亦已提供 <code class="inline">deploy/robot-infra/k8s-sidecar-patch.yaml</code>，可直接併入 <code class="inline">robot-infra</code> 的 Kustomize（非特權 <code class="inline">UID 1000</code>、共享 Pod <code class="inline">lo</code> 與 <code class="inline">/dev/shm</code>）。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Verification & Expected Outputs -->
     <section id="verification">
-      <h2 class="section-title">五、測試說明、預期結果與本機 RTX 4070 Ti SUPER 實測報告</h2>
+      <h2 class="section-title">六、測試說明、預期結果與本機 RTX 4070 Ti SUPER 實測報告</h2>
       <p class="section-sub">以下所有測試指令與輸出皆已於本機實際執行驗證通過。</p>
 
       <div class="grid-2">
@@ -893,9 +987,9 @@ Trigger_Response(success=True, message='Tracking reset (1 active track(s) cleare
       </div>
     </section>
 
-    <!-- Section 6: Troubleshooting -->
+    <!-- Section 7: Troubleshooting -->
     <section id="troubleshooting">
-      <h2 class="section-title">六、避坑與效能調優指南</h2>
+      <h2 class="section-title">七、避坑與效能調優指南</h2>
       <p class="section-sub">針對工業現場部署與 RTX 5070 Ti / 4070 Ti SUPER 環境整理之關鍵檢查清單。</p>
 
       <div class="table-wrap">

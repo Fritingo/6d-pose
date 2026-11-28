@@ -23,6 +23,7 @@ setup(
         "console_scripts": [
             "pose_node = sam3_wapr_pose.pose_node:main",
             "demo_rgbd_publisher = sam3_wapr_pose.demo_rgbd_publisher:main",
+            "isaac_sim_mock_bridge = sam3_wapr_pose.isaac_sim_mock_bridge:main",
         ],
     },
 )

@@ -1,0 +1,79 @@
+# ==============================================================================
+# Optional Kustomize Sidecar Patch for Fritingo/robot-infra (`selkies` Deployment)
+#
+# Runs `sam3-wapr-pose` as a sibling container inside the user's Selkies Pod:
+#   - Shares Pod loopback `lo` (127.0.0.1) CycloneDDS with Isaac Sim 6.2 & MoveIt 2
+#   - Shares `/dev/shm` and personal PVC (`/home/ubuntu/6d-pose`)
+#   - Adheres strictly to robot-infra's security baseline (runAsUser: 1000, non-privileged)
+#   - Uses pre-seeded air-gapped cache on personal PVC (`HF_HUB_OFFLINE=1`)
+#
+# Note: Only enable this Sidecar when you want 6D pose always-on without running
+# `mig-podman`. On K8s single-MIG Pods, verify NVIDIA device plugin visibility or
+# prefer `deploy/robot-infra/run-in-mig-podman.sh` which shares the Pod's MIG slice.
+# ==============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: selkies
+spec:
+  template:
+    spec:
+      containers:
+        - name: sam3-wapr-pose
+          image: registry.local/sam3-wapr-pose:jazzy-cu128
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            privileged: false
+            allowPrivilegeEscalation: false
+          env:
+            - name: HOME
+              value: "/tmp"
+            - name: ROS_LOG_DIR
+              value: "/tmp/ros_log"
+            - name: ROS_DOMAIN_ID
+              value: "0"
+            - name: RMW_IMPLEMENTATION
+              value: "rmw_cyclonedds_cpp"
+            - name: CYCLONEDDS_URI
+              value: "file:///etc/ros/cyclonedds.xml"
+            - name: PYOPENGL_PLATFORM
+              value: "egl"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: "all"
+            - name: WAPR_BACKEND
+              value: "trt"
+            - name: SAM3_BACKEND
+              value: "sam3"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: WAPR_CACHE_DIR
+              value: "/home/ubuntu/6d-pose/cache/wapr"
+            - name: HF_HOME
+              value: "/home/ubuntu/6d-pose/cache/huggingface"
+            - name: TORCH_HOME
+              value: "/home/ubuntu/6d-pose/cache/torch"
+          args:
+            - ros2
+            - launch
+            - sam3_wapr_pose
+            - isaac_sim.launch.py
+            - use_sim_time:=true
+            - output_frame:=world
+            - objects_config:=/home/ubuntu/6d-pose/config/objects.yaml
+            - publish_debug_image:=false
+          volumeMounts:
+            - name: user-home
+              mountPath: /home/ubuntu
+            - name: dshm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              cpu: "2"
+              memory: "8Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"

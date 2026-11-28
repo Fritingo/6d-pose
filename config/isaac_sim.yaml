@@ -1,0 +1,34 @@
+# ==============================================================================
+# Isaac Sim 6.2 + Fritingo/robot-infra ROS 2 Parameter Overlay
+# Matches Isaac Sim `isaacsim.ros2.bridge` (`ROS2CameraHelper` + `ROS2PublishClock`)
+# ==============================================================================
+sam3_wapr_pose_node:
+  ros__parameters:
+    use_sim_time: true
+    objects_config_path: "/workspace/config/objects.yaml"
+
+    # Standard Isaac Sim OmniGraph ROS2CameraHelper topics
+    rgb_topic: "/rgb"
+    depth_topic: "/depth"
+    camera_info_topic: "/camera_info"
+
+    # Transform published Detection3DArray / PoseArray / Markers into `world` (or `base_link`)
+    # for direct MoveIt 2 consumption inside Fritingo/robot-infra
+    output_frame: "world"
+    camera_frame_override: ""
+
+    # Isaac Sim publishes 32FC1 float32 depth in meters (with +inf for background);
+    # depth_scale is only used if a 16UC1 sensor is connected.
+    depth_scale: 0.001
+    min_depth_m: 0.05
+    max_depth_m: 10.0
+
+    # Sync & QoS
+    sync_queue_size: 15
+    sync_slop_sec: 0.10
+    image_qos_reliability: "reliable"
+
+    # Disable debug image over cross-Pod Zenoh bridge if bandwidth-constrained
+    publish_debug_image: true
+    publish_markers: true
+    publish_tf: true

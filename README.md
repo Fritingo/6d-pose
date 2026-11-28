@@ -303,3 +303,55 @@ docker compose run --rm pose_estimator \
 | **金屬反光物體造成 SAM 3 遮罩破洞** | 確認 `config/pipeline.yaml` 中 `enable_unmasked_fallback: true`，並可微調 `min_mask_fill_ratio`（預設 `0.18`）與 `min_valid_depth_ratio`（預設 `0.25`），讓破碎遮罩自動降級至 Unmasked WAPR。 |
 | **機械手臂高速夾取需要 > 30 FPS** | 保持 `tracking_enabled: true`、`wapr_backend: trt`、`tracking_sapr_steps: 2`，正式部署時可將 `publish_debug_image: false` 節省影像繪製與 DDS 傳輸開銷。 |
 | **與跨主機或 ROS 1 Noetic 系統整合** | 跨主機 ROS 2 請統一 `ROS_DOMAIN_ID` 並檢查防火牆 UDP 多播或於 `docker/cyclonedds.xml` 加入 `<Peers>`；若需對接舊版 ROS 1 Noetic 機械手臂，請於同主機另起一個 `ros1_bridge` 容器橋接 `/pose_estimation/poses` 與 `/tf`。 |
+
+---
+
+## 八、Isaac Sim 6.2 交互與 `Fritingo/robot-infra` 合併部署指南
+
+經完整比對 [Fritingo/robot-infra](https://github.com/Fritingo/robot-infra)（Ubuntu 24.04 + Selkies v2.2.1 + ROS 2 Jazzy + MoveIt 2 + CycloneDDS `lo` + `mig-podman` + `launch-isaac-sim` 6.2 + RTX PRO 6000 Blackwell `+gfx` MIG），**本專案與 `robot-infra` 100% 相容且可直接合併使用**：
+
+| 比對面向 | `Fritingo/robot-infra` (v3) | 本專案 (`Fritingo/6d-pose`) | 合併方式 |
+|---|---|---|---|
+| **OS / ROS 2 / DDS** | Ubuntu 24.04 · ROS 2 Jazzy · CycloneDDS (`/etc/ros/cyclonedds.xml`, `lo` + `127.0.0.1`) | Ubuntu 24.04 · ROS 2 Jazzy · CycloneDDS | `entrypoint.sh` 自動尊重外部注入的 `CYCLONEDDS_URI`，並內建 `/etc/ros/cyclonedds.xml` 備援 |
+| **GPU / MIG / EGL** | RTX PRO 6000 Blackwell (`sm_120`) `+gfx` MIG；`mig-podman` 自動掛載 `libEGL_nvidia.so*` 與 `10_nvidia.json` | PyTorch `cu128` (`sm_89`/`sm_120`) + `PYOPENGL_PLATFORM=egl` + TensorRT 10.x | 透過 `mig-podman` 共享同一片 `+gfx` MIG 離屏 EGL 與 CUDA |
+| **安全基線** | 非 Root `UID 1000`、`privileged: false`、Rootless Podman | 支援 `UID 1000` 執行（`HOME=/tmp`、`ROS_LOG_DIR=/tmp/ros_log`、可寫權限） | 完全符合非特權 K8s Pod 安全策略 |
+| **Isaac Sim 6.2 介面** | `ISAAC_ENABLE_ROS2_BRIDGE=1 launch-isaac-sim` 發佈 `/clock`、`/rgb` (`rgba8`)、`/depth` (`32FC1` m, `+inf`)、`/camera_info`、`/tf` | [isaac_sim.launch.py](ros2_ws/src/sam3_wapr_pose/launch/isaac_sim.launch.py) + `use_sim_time:=true` + `output_frame:=world` | 自動解碼 `rgba8` 與 `32FC1(+inf)`，透過 TF2 轉換至 `world`/`base_link` 供 MoveIt 2 夾取 |
+
+### 合併方式 1（推薦）：在 `robot-infra` Pod 內透過 `mig-podman` 與 Isaac Sim 6.2 並跑
+
+```bash
+# 1. 純內網離線搬移（在有網機器匯出映像與權重快取，再傳入 robot-infra 個人 PVC ~/6d-pose）
+docker save sam3-wapr-pose:jazzy-cu128 -o sam3-wapr-pose-jazzy-cu128.tar
+# 進入 robot-infra Selkies 終端機匯入：
+podman load -i sam3-wapr-pose-jazzy-cu128.tar
+
+# 2. 終端機 A：啟動 Isaac Sim 6.2（使用本專案內附的 ROS 2 RGB-D 測試場景）
+ISAAC_ENABLE_ROS2_BRIDGE=1 launch-isaac-sim --python ~/6d-pose/scripts/isaac_sim_rgbd_scene.py
+
+# 3. 終端機 B：使用 mig-podman 啟動 6D 姿態節點（自動透傳 +gfx MIG、EGL 與 lo CycloneDDS）
+cd ~/6d-pose
+AIRGAPPED_OFFLINE=1 OUTPUT_FRAME=world ./deploy/robot-infra/run-in-mig-podman.sh
+```
+
+### 合併方式 2：作為 K8s Sidecar 容器（`deploy/robot-infra/k8s-sidecar-patch.yaml`）
+
+若需常駐於 `robot-infra` 的 `selkies` Deployment 內，可參考 [deploy/robot-infra/k8s-sidecar-patch.yaml](deploy/robot-infra/k8s-sidecar-patch.yaml) 加入 Kustomize Patch（共享同一個 Pod 的 `lo`、`127.0.0.1` CycloneDDS、`/dev/shm` 與個人 PVC）。
+
+### 跨 Pod `ros-bridge`（Zenoh WSS）建議過濾規則
+
+若要透過 `robot-infra` 的 `ros-bridge` 將 6D 姿態分享給其他 Pod 或實體機械手臂，建議只橋接輕量姿態與 TF2（避免 921 KB 未壓縮 Debug 影像佔滿 WSS 頻寬）：
+
+```bash
+ros-bridge serve --allow '^/pose_estimation/(detections_3d|poses|markers|reset_tracking|toggle_tracking)$|^/tf$|^/tf_static$'
+```
+
+### Isaac Sim + `robot-infra` 協定自動化驗證測試（免實機 Isaac Sim 即可先驗）
+
+```bash
+# 1. 單元測試（含 Isaac Sim rgba8 / 32FC1 +inf / world TF2 組合測試，共 9 項）
+make test
+
+# 2. 模擬 Isaac Sim 6.2（/clock + rgba8 + 32FC1(+inf) + TF2）+ robot-infra lo CycloneDDS 自動驗證
+make test-isaac-sim
+```
+

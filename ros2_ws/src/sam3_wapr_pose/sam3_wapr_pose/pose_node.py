@@ -10,11 +10,14 @@ import message_filters
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose, PoseArray, TransformStamped
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import Header
 from std_srvs.srv import SetBool, Trigger
-from tf2_ros import TransformBroadcaster
+from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 from vision_msgs.msg import (
     Detection2DArray,
     Detection3D,
@@ -30,7 +33,11 @@ from sam3_wapr_pose.config_models import (
     load_objects_catalog,
     parse_camera_info_k,
 )
-from sam3_wapr_pose.geometry_utils import render_debug_overlay
+from sam3_wapr_pose.geometry_utils import (
+    pose_matrix_to_xyz_quat,
+    render_debug_overlay,
+    xyz_quat_to_pose_matrix,
+)
 from sam3_wapr_pose.pipeline import ObjectPoseResult, SAM3WAPR6DPipeline
 from sam3_wapr_pose.ros_image_utils import (
     numpy_to_ros_image,
@@ -69,7 +76,12 @@ class SAM3WAPRPoseNode(Node):
         self.publish_markers = bool(self.get_parameter("publish_markers").value)
         self.tf_prefix = str(self.get_parameter("tf_prefix").value)
         self.camera_frame_override = str(self.get_parameter("camera_frame_override").value).strip()
+        self.output_frame = str(self.get_parameter("output_frame").value).strip()
         self.use_external_det2d = bool(self.get_parameter("use_external_det2d").value)
+
+        # Optional TF2 listener when transforming published 6D poses into `world` / `base_link`
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # Cached camera intrinsics & optional external 2D detections
         self._K: Optional[np.ndarray] = None
@@ -172,6 +184,7 @@ class SAM3WAPRPoseNode(Node):
             "publish_markers": True,
             "tf_prefix": "object_",
             "camera_frame_override": "",
+            "output_frame": "",
             "depth_scale": 0.001,
             "min_depth_m": 0.05,
             "max_depth_m": 4.0,
@@ -331,17 +344,18 @@ class SAM3WAPRPoseNode(Node):
             if span > 1e-6:
                 fps = (len(self._frame_times) - 1) / span
 
-        header = rgb_msg.header
-        if self.camera_frame_override:
-            header.frame_id = self.camera_frame_override
-        elif not header.frame_id:
-            header.frame_id = "camera_color_optical_frame"
+        cam_frame = (
+            self.camera_frame_override
+            or rgb_msg.header.frame_id
+            or "camera_color_optical_frame"
+        )
+        cam_header = Header(stamp=rgb_msg.header.stamp, frame_id=cam_frame)
 
-        self._publish_results(results, header)
+        self._publish_results(results, cam_header)
 
         if self.publish_debug_image:
             overlay = render_debug_overlay(rgb, results, self._K, fps=fps, latency_ms=latency_ms)
-            self.pub_debug.publish(numpy_to_ros_image(overlay, "rgb8", header, image_cls=Image))
+            self.pub_debug.publish(numpy_to_ros_image(overlay, "rgb8", cam_header, image_cls=Image))
 
         if (now_mono - self._last_log_time) >= 2.0:
             self._last_log_time = now_mono
@@ -350,39 +364,90 @@ class SAM3WAPRPoseNode(Node):
                 for r in results
             ) or "none"
             self.get_logger().info(
-                f"6D Pose | {fps:.1f} FPS | {latency_ms:.1f} ms | detections: {summary}"
+                f"6D Pose | {fps:.1f} FPS | {latency_ms:.1f} ms | frame={self.output_frame or cam_frame} | detections: {summary}"
             )
 
-    def _publish_results(self, results: List[ObjectPoseResult], header) -> None:
+    def _lookup_output_transform(self, cam_header: Header) -> Tuple[Header, Optional[np.ndarray]]:
+        """Resolve optional TF2 transform `T_output_from_camera` for MoveIt 2 / Isaac Sim."""
+        if not self.output_frame or self.output_frame == cam_header.frame_id:
+            return cam_header, None
+
+        tf_stamped = None
+        try:
+            tf_stamped = self.tf_buffer.lookup_transform(
+                self.output_frame,
+                cam_header.frame_id,
+                Time.from_msg(cam_header.stamp),
+                timeout=Duration(seconds=0.0),
+            )
+        except Exception:
+            # Fallback immediately to latest available TF (zero blocking stall at 30+ FPS)
+            try:
+                tf_stamped = self.tf_buffer.lookup_transform(
+                    self.output_frame,
+                    cam_header.frame_id,
+                    Time(),
+                    timeout=Duration(seconds=0.0),
+                )
+            except Exception as exc:
+                self.get_logger().warn(
+                    f"TF lookup '{self.output_frame}' <- '{cam_header.frame_id}' unavailable ({exc}); "
+                    f"publishing in '{cam_header.frame_id}'.",
+                    throttle_duration_sec=3.0,
+                )
+                return cam_header, None
+
+        tr = tf_stamped.transform.translation
+        rot = tf_stamped.transform.rotation
+        T_out_from_cam = xyz_quat_to_pose_matrix(
+            [tr.x, tr.y, tr.z], [rot.x, rot.y, rot.z, rot.w]
+        )
+        out_header = Header(stamp=cam_header.stamp, frame_id=self.output_frame)
+        return out_header, T_out_from_cam
+
+    def _publish_results(self, results: List[ObjectPoseResult], cam_header: Header) -> None:
+        out_header, T_out_from_cam = self._lookup_output_transform(cam_header)
+
         det3d_array = Detection3DArray()
-        det3d_array.header = header
+        det3d_array.header = out_header
 
         pose_array = PoseArray()
-        pose_array.header = header
+        pose_array.header = out_header
 
         markers = MarkerArray()
         if self.publish_markers:
             clear_marker = Marker()
-            clear_marker.header = header
+            clear_marker.header = out_header
             clear_marker.action = Marker.DELETEALL
             markers.markers.append(clear_marker)
 
         transforms: List[TransformStamped] = []
 
         for idx, res in enumerate(results):
+            # Camera-frame pose (always used for TF2 child_frame to keep a single-parent TF tree)
+            cam_t = res.translation_m
+            cam_q = res.quaternion_xyzw
+
+            # Output-frame pose (either camera_frame or transformed into world/base_link)
+            if T_out_from_cam is not None:
+                T_out_obj = T_out_from_cam @ res.pose_4x4
+                out_t, out_q = pose_matrix_to_xyz_quat(T_out_obj)
+            else:
+                out_t, out_q = cam_t, cam_q
+
             pose_msg = Pose()
-            pose_msg.position.x = float(res.translation_m[0])
-            pose_msg.position.y = float(res.translation_m[1])
-            pose_msg.position.z = float(res.translation_m[2])
-            pose_msg.orientation.x = float(res.quaternion_xyzw[0])
-            pose_msg.orientation.y = float(res.quaternion_xyzw[1])
-            pose_msg.orientation.z = float(res.quaternion_xyzw[2])
-            pose_msg.orientation.w = float(res.quaternion_xyzw[3])
+            pose_msg.position.x = float(out_t[0])
+            pose_msg.position.y = float(out_t[1])
+            pose_msg.position.z = float(out_t[2])
+            pose_msg.orientation.x = float(out_q[0])
+            pose_msg.orientation.y = float(out_q[1])
+            pose_msg.orientation.z = float(out_q[2])
+            pose_msg.orientation.w = float(out_q[3])
             pose_array.poses.append(pose_msg)
 
             # vision_msgs/Detection3D
             det = Detection3D()
-            det.header = header
+            det.header = out_header
             det.id = f"{res.object_name}_{res.instance_id}"
             hyp = ObjectHypothesisWithPose()
             hyp.hypothesis.class_id = res.class_id
@@ -395,21 +460,24 @@ class SAM3WAPRPoseNode(Node):
             det.bbox.size.z = float(res.extents_m[2])
             det3d_array.detections.append(det)
 
-            # TF2 transform
+            # TF2 transform (parent = camera_frame so world -> base_link -> camera -> object_* stays valid)
             if self.publish_tf:
                 tf_msg = TransformStamped()
-                tf_msg.header = header
+                tf_msg.header = cam_header
                 tf_msg.child_frame_id = f"{self.tf_prefix}{res.object_name}_{res.instance_id}"
-                tf_msg.transform.translation.x = pose_msg.position.x
-                tf_msg.transform.translation.y = pose_msg.position.y
-                tf_msg.transform.translation.z = pose_msg.position.z
-                tf_msg.transform.rotation = pose_msg.orientation
+                tf_msg.transform.translation.x = float(cam_t[0])
+                tf_msg.transform.translation.y = float(cam_t[1])
+                tf_msg.transform.translation.z = float(cam_t[2])
+                tf_msg.transform.rotation.x = float(cam_q[0])
+                tf_msg.transform.rotation.y = float(cam_q[1])
+                tf_msg.transform.rotation.z = float(cam_q[2])
+                tf_msg.transform.rotation.w = float(cam_q[3])
                 transforms.append(tf_msg)
 
             # RViz2 Markers (3D oriented bounding box + label)
             if self.publish_markers:
                 box_m = Marker()
-                box_m.header = header
+                box_m.header = out_header
                 box_m.ns = "pose_bboxes"
                 box_m.id = idx * 2
                 box_m.type = Marker.CUBE
@@ -428,14 +496,14 @@ class SAM3WAPRPoseNode(Node):
                 markers.markers.append(box_m)
 
                 txt_m = Marker()
-                txt_m.header = header
+                txt_m.header = out_header
                 txt_m.ns = "pose_labels"
                 txt_m.id = idx * 2 + 1
                 txt_m.type = Marker.TEXT_VIEW_FACING
                 txt_m.action = Marker.ADD
                 txt_m.pose.position.x = pose_msg.position.x
-                txt_m.pose.position.y = pose_msg.position.y - float(res.extents_m[1]) * 0.65
-                txt_m.pose.position.z = pose_msg.position.z
+                txt_m.pose.position.y = pose_msg.position.y
+                txt_m.pose.position.z = pose_msg.position.z + float(res.extents_m[2]) * 0.85
                 txt_m.pose.orientation.w = 1.0
                 txt_m.scale.z = 0.035
                 txt_m.color.r, txt_m.color.g, txt_m.color.b, txt_m.color.a = 1.0, 1.0, 1.0, 1.0

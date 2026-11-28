@@ -24,6 +24,10 @@ sam3_wapr_pose_node:
     publish_markers: true
     tf_prefix: "object_"
     camera_frame_override: "" # Leave empty to use RGB header.frame_id
+    # Optional target frame (e.g. "world" or "base_link" for Isaac Sim / MoveIt 2).
+    # When set, Detection3DArray/PoseArray/Markers are transformed via TF2 into output_frame,
+    # while TF2 still broadcasts camera_frame -> object_* to maintain a valid single-parent TF tree.
+    output_frame: ""
 
     # --- Depth Decoding ---
     # 0.001 converts 16UC1 millimeter depth (RealSense/Orbbec) to meters.

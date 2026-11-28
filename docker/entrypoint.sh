@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -e
 
+# 0. Non-root UID 1000 / Rootless Podman compatibility (robot-infra security baseline)
+if [ -z "${HOME:-}" ] || [ ! -w "${HOME}" ]; then
+  export HOME="/tmp"
+fi
+export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp/ros_log}"
+mkdir -p "${ROS_LOG_DIR}" 2>/dev/null || true
+
 # 1. Source ROS 2 Jazzy
 if [ -f "/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash" ]; then
   source "/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash"
@@ -22,7 +29,7 @@ if [ -n "${VENV_SITE}" ]; then
   export PYTHONPATH="${VENV_SITE}:${PYTHONPATH:-}"
 fi
 
-# 5. Configure CycloneDDS if config file exists
+# 5. Respect externally injected CYCLONEDDS_URI (e.g. robot-infra /etc/ros/cyclonedds.xml)
 if [ -f "/etc/cyclonedds.xml" ] && [ -z "${CYCLONEDDS_URI:-}" ]; then
   export CYCLONEDDS_URI="file:///etc/cyclonedds.xml"
 fi

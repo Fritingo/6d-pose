@@ -175,15 +175,19 @@ COPY scripts /workspace/scripts
 COPY assets /workspace/assets
 COPY ros2_ws/src /workspace/ros2_ws/src
 COPY docker/cyclonedds.xml /etc/cyclonedds.xml
+COPY deploy/robot-infra/cyclonedds-lo.xml /etc/ros/cyclonedds.xml
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && \
     chmod +x /usr/local/bin/entrypoint.sh && \
-    mkdir -p /workspace/cache/wapr /workspace/cache/huggingface /workspace/cache/torch && \
+    mkdir -p /workspace/cache/wapr /workspace/cache/huggingface /workspace/cache/torch /tmp/ros_log && \
+    chmod -R a+rX /workspace && \
+    chmod 1777 /workspace/cache /workspace/cache/wapr /workspace/cache/huggingface /workspace/cache/torch /workspace/assets /workspace/assets/meshes /tmp/ros_log && \
     bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash && \
       source /opt/venv/bin/activate && \
       cd /workspace/ros2_ws && \
-      colcon build --symlink-install"
+      colcon build --symlink-install" && \
+    chmod -R a+rX /workspace/ros2_ws/install /workspace/ros2_ws/build
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["ros2", "launch", "sam3_wapr_pose", "pose_estimation.launch.py"]
